@@ -1,80 +1,398 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-squash_dir="squashfs-root"
-appimage_dir="/tmp/appimages"
+appimage_dir="${APPIMAGE_DIR:-/opt/appimages}"
+bin_dir="${BIN_DIR:-$HOME/.local/bin}"
+desktop_dir="${DESKTOP_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/applications}"
 
-filename=$(basename "$1")
-base_name="${filename%.AppImage}"
-appname_path="${base_name%-[0-9]*}"
+tmpdir=""
+appimage_path=""
+appname=""
+force=false
+source_action="" # "", "keep", or "delete"
 
-how_to_use(){
-  printf "[\033[0;31;40m-\033[0m] Error: No file provided. Usage: $0 /full-path/<filename>\n"
-  exit 1
-}
+RED='\033[0;31;40m'
+GREEN='\033[0;32;40m'
+YELLOW='\033[0;33;40m'
+NC='\033[0m'
 
-check_file(){
-  if [[ ! -f "$1" ]]; then
-    printf "[\033[0;31;40m-\033[0m] Error: The file '%s' does not exist. Please provide a valid file path.\n" "$1"
-    exit 1
+info()  { printf "[${GREEN}+${NC}] %s\n" "$1"; }
+warn()  { printf "[${YELLOW}*${NC}] %s\n" "$1"; }
+error() { printf "[${RED}-${NC}] Error: %s\n" "$1" >&2; exit 1; }
+
+cleanup() {
+  if [[ -n "$tmpdir" && -d "$tmpdir" ]]; then
+    rm -rf "$tmpdir"
   fi
 }
+trap cleanup EXIT INT TERM
 
-# Function to make the AppImage executable
-make_exec() {
-  chmod +x "$1" || {
-    printf "[\033[0;31;40m-\033[0m] Error: Failed to make '%s' executable.\n" "$1"
-    exit 1
-  }
-}
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [OPTIONS] <appimage-path> [app-name]
 
-# Function to extract the AppImage
-extract_file() {
-  "$1" --appimage-extract || {
-    printf "[\033[0;31;40m-\033[0m] Error: Failed to extract AppImage '%s'.\n" "$1"
-    exit 1
-  }
-}
+Extract an AppImage into $appimage_dir/<app-name>/ (flattened), create an
+executable launcher in $bin_dir/<app-name>, and install a .desktop entry in
+$desktop_dir/<app-name>.desktop.
 
-# Function to organize the extracted files
-put_inplace() {
-  mkdir -p "$appimage_dir/$appname_path" || {
-    printf "[\033[0;31;40m-\033[0m] Error: Failed to create directory '%s'.\n" "$appimage_dir/$appname_path"
-    exit 1
-  }
-  mv "$squash_dir" "$appimage_dir/$appname_path" || {
-    printf "[\033[0;31;40m-\033[0m] Error: Failed to move '%s' to '%s'.\n" "$squash_dir" "$appimage_dir/$appname_path"
-    exit 1
-  }
-  printf "[\033[0;32;40m+\033[0m] AppImage extracted to '%s/%s'.\n" "$appimage_dir" "$appname_path"
+Options:
+  -n, --name <name>   Override the detected application/command name
+      --dir <path>    Install directory (default: $appimage_dir)
+  -f, --force         Overwrite existing installation without prompting
+  -d, --delete        Delete the original AppImage after extraction
+  -k, --keep          Keep the original AppImage after extraction
+  -h, --help          Show this help message
+
+Environment variables:
+  APPIMAGE_DIR        Override base extraction directory (default: /opt/appimages)
+  BIN_DIR             Override launcher bin directory (default: ~/.local/bin)
+  DESKTOP_DIR         Override .desktop directory (default: ~/.local/share/applications)
+EOF
 }
 
 resolve_path() {
   local input_path="$1"
-
-  # Expand ~ to the full home directory path
   if [[ "$input_path" =~ ^~ ]]; then
     input_path="${input_path/#\~/$HOME}"
   fi
-
-  # Resolve the absolute path
-  realpath "$input_path" || {
-    printf "Error: Failed to resolve the path '%s'. Ensure the file exists.\n" "$input_path"
-    exit 1
-  }
+  realpath "$input_path" 2>/dev/null || error "Failed to resolve path '$input_path'. Ensure the file exists."
 }
 
-main(){
-  if [[ -z $1 ]]; then
-    how_to_use
+resolve_dir_path() {
+  local input_path="$1"
+  if [[ "$input_path" =~ ^~ ]]; then
+    input_path="${input_path/#\~/$HOME}"
+  fi
+  realpath -m "$input_path" 2>/dev/null || error "Invalid directory path '$input_path'."
+}
+
+derive_app_name() {
+  local fname
+  local name
+  fname=$(basename "$1")
+
+  # Strip .AppImage / .appimage suffix (case-insensitive)
+  name="${fname%.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]}"
+  name=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+
+  # Strip trailing version / architecture / platform tokens
+  name=$(printf '%s' "$name" | sed -E 's/([-_](v?[0-9]+(\.[0-9]+)*|x86_64|amd64|aarch64|arm64|i386|i686|linux|appimage))+.*$//')
+  name=$(printf '%s' "$name" | tr -s '[:space:]' '-' | sed -E 's/^-+|-+$//g')
+
+  if [[ -z "$name" ]]; then
+    name=$(printf '%s' "${fname%.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]}" | tr '[:upper:]' '[:lower:]')
+  fi
+  printf '%s' "$name"
+}
+
+validate_app_name() {
+  local name="$1"
+  [[ -n "$name" ]] || error "Application name cannot be empty."
+  if [[ "$name" == */* || "$name" == "." || "$name" == ".." || "$name" =~ [[:space:]] ]]; then
+    error "Invalid application name '$name'. Use a single filename-safe name without spaces or slashes."
+  fi
+}
+
+parse_args() {
+  local positional=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n|--name)
+        [[ $# -ge 2 ]] || error "Missing value for $1."
+        appname="$2"
+        shift 2
+        ;;
+      --dir)
+        [[ $# -ge 2 ]] || error "Missing value for $1."
+        appimage_dir=$(resolve_dir_path "$2")
+        shift 2
+        ;;
+      -f|--force)
+        force=true
+        shift
+        ;;
+      -d|--delete)
+        source_action="delete"
+        shift
+        ;;
+      -k|--keep)
+        source_action="keep"
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ $# -gt 0 ]]; do
+          positional+=("$1")
+          shift
+        done
+        ;;
+      -*)
+        error "Unknown option: $1. Use --help for usage."
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ ${#positional[@]} -lt 1 ]]; then
+    usage >&2
+    exit 1
+  fi
+  if [[ ${#positional[@]} -gt 2 ]]; then
+    error "Too many arguments. Use --help for usage."
   fi
 
-  # Resolve the absolute path
-  appimage_path=$(resolve_path "$1")
+  appimage_path=$(resolve_path "${positional[0]}")
+  [[ -f "$appimage_path" ]] || error "File '$appimage_path' does not exist."
 
-  check_file "$appimage_path"
-  make_exec "$appimage_path"
-  extract_file "$appimage_path"
-  put_inplace
+  if [[ -z "$appname" ]]; then
+    if [[ ${#positional[@]} -eq 2 ]]; then
+      appname="${positional[1]}"
+    else
+      appname=$(derive_app_name "$appimage_path")
+    fi
+  fi
+  validate_app_name "$appname"
+}
+
+confirm_replace_if_exists() {
+  local target_dir="$1"
+  if [[ -e "$target_dir" && "$force" != true ]]; then
+    if [[ ! -t 0 ]]; then
+      error "'$target_dir' already exists. Re-run with --force to replace it."
+    fi
+    local reply
+    read -r -p "$(printf "[${YELLOW}*${NC}] '%s' already exists. Replace it? [y/N]: " "$target_dir")" reply
+    case "$reply" in
+      [yY]|[yY][eE][sS]) ;;
+      *)
+        warn "Aborted; existing installation left untouched."
+        exit 0
+        ;;
+    esac
+  fi
+}
+
+extract_to_target() {
+  local target_dir="$1"
+  local exec_source="$appimage_path"
+
+  mkdir -p "$appimage_dir"
+  tmpdir=$(mktemp -d "$appimage_dir/.extract-XXXXXX")
+
+  if [[ ! -x "$exec_source" ]]; then
+    if ! chmod +x "$exec_source" 2>/dev/null; then
+      cp "$exec_source" "$tmpdir/source.AppImage"
+      chmod +x "$tmpdir/source.AppImage"
+      exec_source="$tmpdir/source.AppImage"
+    fi
+  fi
+
+  info "Extracting '$(basename "$appimage_path")'..."
+  if ! (cd "$tmpdir" && "$exec_source" --appimage-extract >"$tmpdir/extract.log" 2>&1); then
+    tail -n 20 "$tmpdir/extract.log" >&2 || true
+    error "Failed to extract AppImage '$appimage_path'."
+  fi
+
+  [[ -d "$tmpdir/squashfs-root" ]] || error "Extraction succeeded but 'squashfs-root' was not found."
+
+  # Swap atomically within $appimage_dir so a failed move restores the previous install
+  if [[ -e "$target_dir" ]]; then
+    mv "$target_dir" "$tmpdir/old-install"
+    if ! mv "$tmpdir/squashfs-root" "$target_dir"; then
+      mv "$tmpdir/old-install" "$target_dir" || true
+      error "Failed to move extracted files into '$target_dir'."
+    fi
+  else
+    mv "$tmpdir/squashfs-root" "$target_dir" || error "Failed to move extracted files into '$target_dir'."
+  fi
+
+  info "Installed files to '$target_dir'."
+}
+
+find_entry_point() {
+  local target_dir="$1"
+  if [[ -e "$target_dir/AppRun" ]]; then
+    chmod +x "$target_dir/AppRun" 2>/dev/null || true
+    printf '%s' "$target_dir/AppRun"
+  elif [[ -x "$target_dir/$appname" ]]; then
+    printf '%s' "$target_dir/$appname"
+  else
+    error "Could not find executable 'AppRun' or '$appname' inside '$target_dir'."
+  fi
+}
+
+create_bin_launcher() {
+  local entry_point="$1"
+  local launcher="$bin_dir/$appname"
+
+  mkdir -p "$bin_dir"
+  cat >"$launcher" <<EOF
+#!/bin/sh
+exec "$entry_point" "\$@"
+EOF
+  chmod +x "$launcher"
+  info "Created command launcher '$launcher'."
+}
+
+find_icon_path() {
+  local target_dir="$1"
+  local candidate=""
+
+  if [[ -e "$target_dir/.DirIcon" ]]; then
+    candidate=$(realpath "$target_dir/.DirIcon" 2>/dev/null || true)
+    if [[ -f "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  fi
+
+  for ext in png svg xpm; do
+    if [[ -e "$target_dir/$appname.$ext" ]]; then
+      candidate=$(realpath "$target_dir/$appname.$ext" 2>/dev/null || true)
+      if [[ -f "$candidate" ]]; then
+        printf '%s' "$candidate"
+        return 0
+      fi
+    fi
+  done
+
+  candidate=$(find "$target_dir/usr/share/icons" -maxdepth 5 -type f \( -name '*.png' -o -name '*.svg' \) 2>/dev/null | sort -r | head -n 1 || true)
+  if [[ -n "$candidate" && -f "$candidate" ]]; then
+    printf '%s' "$candidate"
+    return 0
+  fi
+
+  return 1
+}
+
+find_source_desktop() {
+  local target_dir="$1"
+  local found=""
+
+  found=$(find "$target_dir" -maxdepth 1 -type f -name '*.desktop' 2>/dev/null | head -n 1 || true)
+  if [[ -z "$found" && -d "$target_dir/usr/share/applications" ]]; then
+    found=$(find "$target_dir/usr/share/applications" -maxdepth 2 -type f -name '*.desktop' 2>/dev/null | head -n 1 || true)
+  fi
+  printf '%s' "$found"
+}
+
+create_desktop_entry() {
+  local target_dir="$1"
+  local entry_point="$2"
+  local dest_desktop="$desktop_dir/$appname.desktop"
+  local src_desktop=""
+  local icon_path=""
+
+  mkdir -p "$desktop_dir"
+  src_desktop=$(find_source_desktop "$target_dir")
+  icon_path=$(find_icon_path "$target_dir" || true)
+
+  if [[ -n "$src_desktop" ]]; then
+    local add_missing_icon=0
+    if [[ -n "$icon_path" ]] && ! grep -q '^Icon=' "$src_desktop"; then
+      add_missing_icon=1
+    fi
+
+    awk -v exec_path="$entry_point" -v icon_path="$icon_path" -v add_missing_icon="$add_missing_icon" '
+      /^TryExec=/ { next }
+      /^Exec=/ {
+        val = substr($0, 6)
+        sub(/^[[:space:]]+/, "", val)
+        if (val ~ /^"/) {
+          sub(/^"[^"]*"[[:space:]]*/, "", val)
+        } else {
+          sub(/^[^[:space:]]+[[:space:]]*/, "", val)
+        }
+        if (val != "") {
+          printf "Exec=\"%s\" %s\n", exec_path, val
+        } else {
+          printf "Exec=\"%s\"\n", exec_path
+        }
+        next
+      }
+      /^Icon=/ && icon_path != "" {
+        printf "Icon=%s\n", icon_path
+        next
+      }
+      {
+        print
+        if (add_missing_icon == 1 && /^\[Desktop Entry\][[:space:]]*$/) {
+          printf "Icon=%s\n", icon_path
+          add_missing_icon = 0
+        }
+      }
+    ' "$src_desktop" >"$dest_desktop"
+  else
+    {
+      printf '[Desktop Entry]\n'
+      printf 'Type=Application\n'
+      printf 'Name=%s\n' "$appname"
+      printf 'Exec="%s" %%U\n' "$entry_point"
+      printf 'Terminal=false\n'
+      if [[ -n "$icon_path" ]]; then
+        printf 'Icon=%s\n' "$icon_path"
+      fi
+    } >"$dest_desktop"
+  fi
+
+  chmod 644 "$dest_desktop"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$desktop_dir" >/dev/null 2>&1 || true
+  fi
+  info "Created desktop entry '$dest_desktop'."
+}
+
+handle_source_appimage() {
+  case "$source_action" in
+    delete)
+      rm -f "$appimage_path"
+      info "Deleted original AppImage '$appimage_path'."
+      return 0
+      ;;
+    keep)
+      info "Kept original AppImage '$appimage_path'."
+      return 0
+      ;;
+  esac
+
+  if [[ ! -t 0 ]]; then
+    info "Kept original AppImage '$appimage_path' (non-interactive shell)."
+    return 0
+  fi
+
+  local reply
+  read -r -p "$(printf "[${YELLOW}*${NC}] Delete original AppImage '%s'? [y/N]: " "$appimage_path")" reply
+  case "$reply" in
+    [yY]|[yY][eE][sS])
+      rm -f "$appimage_path"
+      info "Deleted original AppImage '$appimage_path'."
+      ;;
+    *)
+      info "Kept original AppImage '$appimage_path'."
+      ;;
+  esac
+}
+
+main() {
+  parse_args "$@"
+
+  local target_dir="$appimage_dir/$appname"
+  confirm_replace_if_exists "$target_dir"
+  extract_to_target "$target_dir"
+
+  local entry_point
+  entry_point=$(find_entry_point "$target_dir")
+
+  create_bin_launcher "$entry_point"
+  create_desktop_entry "$target_dir" "$entry_point"
+  handle_source_appimage
 }
 
 main "$@"
